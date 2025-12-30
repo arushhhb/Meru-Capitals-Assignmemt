@@ -1,0 +1,454 @@
+# =========================
+# ENHANCED ORB Intraday Backtest (ONE CELL)
+# =========================
+import os, glob, warnings
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from datetime import timedelta
+
+warnings.filterwarnings("ignore")
+
+# ---------- CONFIG ----------
+DATA_DIR = "/content/drive/MyDrive/stock_data_aug_2025"
+BASE_CAPITAL = 1_000_000  # 10 lac
+TOP_N = 10
+
+# ORB params - OPTIMIZED
+TURNOVER_START = (9,15)
+TURNOVER_END   = (9,25)
+ORB_START      = (9,15)
+ORB_END        = (9,25)     # ✨ Shorter ORB = tighter range = better breakouts (was 9:30)
+TRADE_START    = (9,25)     # ✨ Start trading immediately after ORB
+LAST_ENTRY     = (14,30)    # ✨ Stop new entries earlier (was 15:00) - avoid late-day noise
+EOD_EXIT       = (15,29)
+
+RISK_PER_TRADE = 0.005      # 0.5%
+STOP_LOSS_PCT  = 0.0075     # ✨ 0.75% (wider to avoid premature stops in volatile ORB)
+TARGET_PCT     = 0.015      # ✨ 1.5% (balanced risk:reward = 1:2)
+TRAIL_START_PCT= 0.007      # ✨ Start trailing after 0.7% profit
+TRAIL_PCT      = 0.005      # ✨ 0.5% trailing (tighter to lock profits)
+
+# ✨ NEW: Volume & Range Filters
+MIN_ORB_RANGE_PCT = 0.003   # Min 0.3% range (avoid flat ranges)
+MAX_ORB_RANGE_PCT = 0.03    # Max 3% range (avoid gaps/crazy volatility)
+MIN_ORB_VOLUME = 10000      # Minimum volume in ORB period
+
+# ---------- HELPERS ----------
+def _dt_range(df_time, hhmm_start, hhmm_end):
+    d0 = df_time.iloc[0].normalize()
+    st = d0 + pd.Timedelta(hours=hhmm_start[0], minutes=hhmm_start[1])
+    en = d0 + pd.Timedelta(hours=hhmm_end[0],   minutes=hhmm_end[1])
+    return st, en
+
+def discover_files(data_dir):
+    candidates = []
+    if data_dir: candidates.append(data_dir)
+    candidates += [
+        "/content/drive/MyDrive/stock_data_aug_2025",
+        "/content/stock_data_aug_2025",
+        "/content/drive/MyDrive",
+        "/content"
+    ]
+    exts = ("*.xlsx","*.xls","*.csv","*.parquet")
+    found = []
+    tried = []
+    for root in candidates:
+        if not root or not os.path.exists(root): 
+            tried.append(root)
+            continue
+        tried.append(root)
+        for ext in exts:
+            found += glob.glob(os.path.join(root, "**", ext), recursive=True)
+    found = list(dict.fromkeys(found))
+    nse = [f for f in found if "dataNSE_" in os.path.basename(f)]
+    return (nse if len(nse)>0 else found), tried
+
+def read_file(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in [".xlsx",".xls"]:
+        df = pd.read_excel(path)
+    elif ext == ".csv":
+        df = pd.read_csv(path)
+    elif ext == ".parquet":
+        df = pd.read_parquet(path)
+    else:
+        return None
+    df.columns = [c.strip().lower() for c in df.columns]
+    needed = {"ticker","time","open","high","low","close","volume"}
+    if not needed.issubset(set(df.columns)):
+        return None
+    df["time"] = pd.to_datetime(df["time"])
+    df = df.sort_values(["ticker","time"]).reset_index(drop=True)
+    return df
+
+def turnover_first_10m(df_ticker):
+    st, en = _dt_range(df_ticker["time"], TURNOVER_START, TURNOVER_END)
+    w = df_ticker[(df_ticker["time"]>=st) & (df_ticker["time"]<en)]
+    if len(w)==0: return 0.0
+    return float((w["volume"].astype(float) * w["close"].astype(float)).sum())
+
+def compute_metrics(trades_df, daily_pnl_series, base_capital):
+    if trades_df is None or len(trades_df)==0:
+        return {
+            "Trades": 0,
+            "Total Return": 0.0,
+            "Max Drawdown": 0.0,
+            "Win Rate": 0.0,
+            "Sharpe (daily)": 0.0,
+            "Avg Win": 0.0,
+            "Avg Loss": 0.0,
+            "Profit Factor": 0.0
+        }
+    total_pnl = trades_df["pnl"].sum()
+    total_ret = (total_pnl / base_capital) * 100.0
+    win_rate = 100.0 * (trades_df["pnl"] > 0).mean()
+    
+    # Win/Loss stats
+    wins = trades_df[trades_df["pnl"] > 0]["pnl"]
+    losses = trades_df[trades_df["pnl"] < 0]["pnl"]
+    avg_win = float(wins.mean()) if len(wins) > 0 else 0.0
+    avg_loss = float(losses.mean()) if len(losses) > 0 else 0.0
+    
+    # Profit Factor
+    gross_profit = float(wins.sum()) if len(wins) > 0 else 0.0
+    gross_loss = abs(float(losses.sum())) if len(losses) > 0 else 0.0
+    profit_factor = gross_profit / gross_loss if gross_loss > 0 else 0.0
+
+    eq = daily_pnl_series.cumsum()
+    peak = eq.cummax()
+    dd = eq - peak
+    max_dd = float(dd.min())
+    max_dd_pct = (max_dd / base_capital) * 100.0
+
+    dr = daily_pnl_series / base_capital
+    if dr.std(ddof=1) == 0 or len(dr) < 2:
+        sharpe = 0.0
+    else:
+        sharpe = float((dr.mean() / dr.std(ddof=1)) * np.sqrt(252))
+
+    return {
+        "Trades": int(len(trades_df)),
+        "Total Return": float(total_ret),
+        "Max Drawdown": float(max_dd_pct),
+        "Win Rate": float(win_rate),
+        "Sharpe (daily)": float(sharpe),
+        "Avg Win": avg_win,
+        "Avg Loss": avg_loss,
+        "Profit Factor": profit_factor
+    }
+
+# ---------- ENHANCED ORB SIM ----------
+def simulate_orb_for_ticker(df_ticker, allocated_capital):
+    if len(df_ticker) < 30:
+        return None
+
+    orb_st, orb_en = _dt_range(df_ticker["time"], ORB_START, ORB_END)
+    trade_st, _     = _dt_range(df_ticker["time"], TRADE_START, TRADE_START)
+    last_entry, _   = _dt_range(df_ticker["time"], LAST_ENTRY, LAST_ENTRY)
+    eod_exit, _     = _dt_range(df_ticker["time"], EOD_EXIT, EOD_EXIT)
+
+    orb = df_ticker[(df_ticker["time"]>=orb_st) & (df_ticker["time"]<orb_en)]
+    if len(orb)==0:
+        return None
+
+    orb_high = float(orb["high"].max())
+    orb_low  = float(orb["low"].min())
+    orb_mid = (orb_high + orb_low) / 2
+    orb_range = orb_high - orb_low
+    orb_volume = float(orb["volume"].sum())
+    
+    # ✨ FILTERS: Skip bad ORB conditions
+    if orb_high <= 0 or orb_low <= 0 or orb_high <= orb_low:
+        return None
+    
+    range_pct = orb_range / orb_mid
+    if range_pct < MIN_ORB_RANGE_PCT or range_pct > MAX_ORB_RANGE_PCT:
+        return None  # Too flat or too volatile
+    
+    if orb_volume < MIN_ORB_VOLUME:
+        return None  # Low volume = unreliable breakout
+
+    scan = df_ticker[(df_ticker["time"]>=trade_st) & (df_ticker["time"]<=eod_exit)].copy()
+    if len(scan)==0:
+        return None
+
+    risk_amount = allocated_capital * RISK_PER_TRADE
+
+    in_pos = False
+    direction = None
+    entry_time = entry_price = qty = None
+    sl = tp = None
+    trailing_active = False
+    best_price = None
+    
+    # ✨ Track breakout momentum
+    breakout_candle_volume = 0
+
+    for i, r in scan.iterrows():
+        t = r["time"]
+
+        # ---- ENTRY ----
+        if (not in_pos) and (t <= last_entry):
+            # ✨ LONG: More conservative entry (close above ORB high, not just touch)
+            if r["close"] > orb_high and r["high"] >= orb_high:
+                direction = "LONG"
+                entry_price = max(orb_high, float(r["open"]))  # Fill at open if gapped up
+                entry_time = t
+                breakout_candle_volume = float(r["volume"])
+                
+                qty = int(risk_amount / (entry_price * STOP_LOSS_PCT))
+                if qty <= 0:
+                    return None
+                    
+                sl = entry_price * (1 - STOP_LOSS_PCT)
+                tp = entry_price * (1 + TARGET_PCT)
+                in_pos = True
+                trailing_active = False
+                best_price = entry_price
+                continue
+                
+            # ✨ SHORT: Close below ORB low
+            if r["close"] < orb_low and r["low"] <= orb_low:
+                direction = "SHORT"
+                entry_price = min(orb_low, float(r["open"]))
+                entry_time = t
+                breakout_candle_volume = float(r["volume"])
+                
+                qty = int(risk_amount / (entry_price * STOP_LOSS_PCT))
+                if qty <= 0:
+                    return None
+                    
+                sl = entry_price * (1 + STOP_LOSS_PCT)
+                tp = entry_price * (1 - TARGET_PCT)
+                in_pos = True
+                trailing_active = False
+                best_price = entry_price
+                continue
+
+        # ---- MANAGE / EXIT ----
+        if in_pos:
+            # EOD
+            if t >= eod_exit:
+                exit_price = float(r["close"])
+                exit_time = t
+                reason = "MARKET_CLOSE"
+                break
+
+            if direction == "LONG":
+                # Stop
+                if float(r["low"]) <= sl:
+                    exit_price = sl
+                    exit_time = t
+                    reason = "STOP_LOSS"
+                    break
+                # Target
+                if float(r["high"]) >= tp:
+                    exit_price = tp
+                    exit_time = t
+                    reason = "TARGET"
+                    break
+
+                # ✨ Dynamic trailing activation
+                current_profit_pct = (float(r["high"]) - entry_price) / entry_price
+                if (not trailing_active) and current_profit_pct >= TRAIL_START_PCT:
+                    trailing_active = True
+                    best_price = float(r["high"])
+                    new_sl = best_price * (1 - TRAIL_PCT)
+                    sl = max(sl, new_sl)  # Only move up
+
+                if trailing_active:
+                    if float(r["high"]) > best_price:
+                        best_price = float(r["high"])
+                        new_sl = best_price * (1 - TRAIL_PCT)
+                        sl = max(sl, new_sl)
+
+            else:  # SHORT
+                if float(r["high"]) >= sl:
+                    exit_price = sl
+                    exit_time = t
+                    reason = "STOP_LOSS"
+                    break
+                if float(r["low"]) <= tp:
+                    exit_price = tp
+                    exit_time = t
+                    reason = "TARGET"
+                    break
+
+                current_profit_pct = (entry_price - float(r["low"])) / entry_price
+                if (not trailing_active) and current_profit_pct >= TRAIL_START_PCT:
+                    trailing_active = True
+                    best_price = float(r["low"])
+                    new_sl = best_price * (1 + TRAIL_PCT)
+                    sl = min(sl, new_sl)
+
+                if trailing_active:
+                    if float(r["low"]) < best_price:
+                        best_price = float(r["low"])
+                        new_sl = best_price * (1 + TRAIL_PCT)
+                        sl = min(sl, new_sl)
+    else:
+        if not in_pos:
+            return None
+        exit_price = float(scan.iloc[-1]["close"])
+        exit_time = scan.iloc[-1]["time"]
+        reason = "MARKET_CLOSE"
+
+    # PnL
+    if direction == "LONG":
+        pnl = (exit_price - entry_price) * qty
+        ret_pct = (exit_price - entry_price) / entry_price * 100.0
+    else:
+        pnl = (entry_price - exit_price) * qty
+        ret_pct = (entry_price - exit_price) / entry_price * 100.0
+
+    return {
+        "ticker": str(df_ticker["ticker"].iloc[0]),
+        "date": str(df_ticker["time"].iloc[0].date()),
+        "direction": direction,
+        "entry_time": entry_time,
+        "entry_price": float(entry_price),
+        "exit_time": exit_time,
+        "exit_price": float(exit_price),
+        "exit_reason": reason,
+        "qty": int(qty),
+        "pnl": float(pnl),
+        "return_pct": float(ret_pct),
+        "orb_high": float(orb_high),
+        "orb_low": float(orb_low),
+        "orb_range_pct": float(range_pct * 100),
+        "breakout_volume": float(breakout_candle_volume)
+    }
+
+# ---------- RUN ----------
+files, tried_paths = discover_files(DATA_DIR)
+print("Tried paths:")
+for p in tried_paths: print(" -", p)
+print("\nFound files:", len(files))
+if len(files) > 0:
+    print("Example:", files[0])
+
+all_trades = []
+daily_pnl = {}
+
+for f in files:
+    df = read_file(f)
+    if df is None or len(df)==0:
+        continue
+
+    for day, df_day in df.groupby(df["time"].dt.date):
+        tickers = []
+        turnovers = []
+        for tkr, dft in df_day.groupby("ticker"):
+            tv = turnover_first_10m(dft)
+            turnovers.append(tv)
+            tickers.append(tkr)
+
+        if len(tickers) < TOP_N:
+            continue
+
+        top_idx = np.argsort(turnovers)[::-1][:TOP_N]
+        top_tickers = [tickers[i] for i in top_idx]
+
+        allocated_per_stock = BASE_CAPITAL / TOP_N
+        day_pnl = 0.0
+
+        for tkr in top_tickers:
+            dft = df_day[df_day["ticker"] == tkr].copy().reset_index(drop=True)
+            tr = simulate_orb_for_ticker(dft, allocated_per_stock)
+            if tr is not None:
+                all_trades.append(tr)
+                day_pnl += tr["pnl"]
+
+        daily_pnl[str(day)] = daily_pnl.get(str(day), 0.0) + day_pnl
+
+# ---------- RESULTS ----------
+trades_df = pd.DataFrame(all_trades).sort_values(["date","entry_time"]) if len(all_trades)>0 else pd.DataFrame()
+daily_pnl_series = pd.Series(daily_pnl).sort_index()
+metrics = compute_metrics(trades_df, daily_pnl_series, BASE_CAPITAL)
+
+print("\n==================== ENHANCED ORB RESULTS ====================")
+print(f"Trades: {metrics['Trades']}")
+print(f"Total Return: {metrics['Total Return']:.2f}%")
+print(f"Max Drawdown: {metrics['Max Drawdown']:.2f}%")
+print(f"Win Rate: {metrics['Win Rate']:.2f}%")
+print(f"Sharpe (daily): {metrics['Sharpe (daily)']:.2f}")
+print(f"Avg Win: ₹{metrics['Avg Win']:,.2f}")
+print(f"Avg Loss: ₹{metrics['Avg Loss']:,.2f}")
+print(f"Profit Factor: {metrics['Profit Factor']:.2f}")
+
+# ✨ Exit reason breakdown
+if len(trades_df) > 0:
+    print("\n--- Exit Reason Breakdown ---")
+    exit_counts = trades_df['exit_reason'].value_counts()
+    for reason, count in exit_counts.items():
+        pct = (count / len(trades_df)) * 100
+        print(f"{reason}: {count} ({pct:.1f}%)")
+
+print("\nTrade log (first 20):")
+if len(trades_df)>0:
+    display_cols = ["date","ticker","direction","entry_time","entry_price","exit_time","exit_price","exit_reason","qty","pnl","return_pct"]
+    print(trades_df[display_cols].head(20).to_string(index=False))
+    
+    # Save to CSV
+    output_file = "/content/drive/MyDrive/orb_trade_log_enhanced.csv"
+    trades_df.to_csv(output_file, index=False)
+    print(f"\n✅ Full trade log saved to: {output_file}")
+else:
+    print("No trades executed.")
+
+# ---------- ENHANCED PLOTS ----------
+if len(daily_pnl_series) > 0:
+    fig, axes = plt.subplots(3, 1, figsize=(14, 10))
+    
+    # Equity Curve
+    eq = daily_pnl_series.cumsum()
+    axes[0].plot(eq.index, eq.values, linewidth=2, color='green')
+    axes[0].set_title("Equity Curve (Cumulative PnL)", fontsize=14, fontweight='bold')
+    axes[0].set_ylabel("PnL (₹)")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].tick_params(axis='x', rotation=45)
+    
+    # Drawdown
+    peak = eq.cummax()
+    dd = eq - peak
+    axes[1].fill_between(dd.index, dd.values, 0, color='red', alpha=0.3)
+    axes[1].set_title("Drawdown", fontsize=14, fontweight='bold')
+    axes[1].set_ylabel("Drawdown (₹)")
+    axes[1].grid(True, alpha=0.3)
+    axes[1].tick_params(axis='x', rotation=45)
+    
+    # Daily PnL Distribution
+    axes[2].bar(daily_pnl_series.index, daily_pnl_series.values, 
+                color=['green' if x > 0 else 'red' for x in daily_pnl_series.values])
+    axes[2].set_title("Daily PnL", fontsize=14, fontweight='bold')
+    axes[2].set_ylabel("PnL (₹)")
+    axes[2].axhline(y=0, color='black', linestyle='-', linewidth=0.5)
+    axes[2].grid(True, alpha=0.3)
+    axes[2].tick_params(axis='x', rotation=45)
+    
+    plt.tight_layout()
+    plt.show()
+    
+    # Additional: Win/Loss distribution
+    if len(trades_df) > 0:
+        fig, ax = plt.subplots(1, 2, figsize=(12, 4))
+        
+        # PnL histogram
+        ax[0].hist(trades_df['pnl'], bins=30, edgecolor='black', alpha=0.7)
+        ax[0].axvline(x=0, color='red', linestyle='--', linewidth=2)
+        ax[0].set_title("Trade PnL Distribution")
+        ax[0].set_xlabel("PnL (₹)")
+        ax[0].set_ylabel("Frequency")
+        ax[0].grid(True, alpha=0.3)
+        
+        # Return % histogram
+        ax[1].hist(trades_df['return_pct'], bins=30, edgecolor='black', alpha=0.7, color='orange')
+        ax[1].axvline(x=0, color='red', linestyle='--', linewidth=2)
+        ax[1].set_title("Trade Return % Distribution")
+        ax[1].set_xlabel("Return %")
+        ax[1].set_ylabel("Frequency")
+        ax[1].grid(True, alpha=0.3)
+        
+        plt.tight_layout()
+        plt.show()
